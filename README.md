@@ -63,8 +63,21 @@ orbitflow/
 │   ├── worker/         # claim task, heartbeat, chạy handler
 │   ├── loadtest/       # đo trigger throughput/latency, fan-out, idempotency
 │   └── chaos/          # kill worker giữa task, đo thu hồi lease + fencing
-├── internal/           # config, store (PostgreSQL), domain, engine, api, auth
-├── frontend/           # React + Vite + TypeScript dashboard
+├── internal/
+│   ├── api/            # HTTP layer: server/router, middleware, helpers,
+│   │                   #   handlers_<nhóm>.go (auth/workflows/runs/queues/…)
+│   ├── store/          # PostgreSQL: runs_create/query/actions, claim,
+│   │                   #   scheduler_tick, leader, workers, overview, seed…
+│   ├── domain/         # DAG validation, cron, retry backoff (thuần, dễ test)
+│   ├── engine/         # scheduler/worker loop + handlers_<nhóm>.go + SSRF guard
+│   ├── auth/           # JWT + API key
+│   ├── apiclient/      # HTTP client dùng chung cho loadtest/chaos
+│   └── config/         # đọc cấu hình từ env
+├── frontend/src/       # React + Vite + TypeScript dashboard
+│   ├── pages/          # mỗi trang một file (workflows/ tách list/detail/editor)
+│   ├── components/     # Badge, DagGraph, ThroughputChart, Icon, ToastStack…
+│   ├── hooks/          # useData
+│   └── lib/            # api client, format helpers, types, templates
 ├── docker-compose.yml
 ├── Dockerfile          # build 3 binary Go
 ├── CHAY-ORBITFLOW.bat  # bấm đúp chạy trên Windows

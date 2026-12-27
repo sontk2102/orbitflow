@@ -2,44 +2,13 @@ package store
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"orbitflow/internal/domain"
 )
-
-// Leader lock key for the scheduler (distinct from the migration lock).
-const leaderLockKey = 727272002
-
-// TryAcquireLeader takes the scheduler leader lock on a dedicated
-// connection. The lock is session-scoped: it is held until ReleaseLeader
-// or the connection dies, which is exactly the failover semantics we want
-// (a crashed leader's lock evaporates and a standby takes over).
-func (s *Store) TryAcquireLeader(ctx context.Context) (*pgxpool.Conn, bool, error) {
-	conn, err := s.Pool.Acquire(ctx)
-	if err != nil {
-		return nil, false, err
-	}
-	var ok bool
-	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, leaderLockKey).Scan(&ok); err != nil {
-		conn.Release()
-		return nil, false, err
-	}
-	if !ok {
-		conn.Release()
-		return nil, false, nil
-	}
-	return conn, true, nil
-}
-
-func ReleaseLeader(ctx context.Context, conn *pgxpool.Conn) {
-	_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, leaderLockKey)
-	conn.Release()
-}
 
 // SchedulerTick performs one full scheduling pass in a single transaction:
 // fire due cron schedules, reclaim expired leases, promote/skip pending
@@ -195,104 +164,4 @@ func promotePending(ctx context.Context, tx pgx.Tx) error {
 		}
 	}
 	return nil
-}
-
-// ClaimTask atomically claims the highest-priority available task.
-// FOR UPDATE SKIP LOCKED means concurrent workers never block each other
-// and never claim the same row. Each claim bumps the fencing token.
-func (s *Store) ClaimTask(ctx context.Context, workerID string, lease time.Duration) (Task, error) {
-	task, err := scanTask(s.Pool.QueryRow(ctx, `
-		UPDATE tasks SET status='running', attempt=attempt+1,
-		  lease_owner=$1, lease_expires_at=now()+($2 * interval '1 second'),
-		  fencing_token=fencing_token+1, started_at=now(), finished_at=NULL,
-		  error=NULL, updated_at=now()
-		WHERE id = (
-		  SELECT t.id FROM tasks t JOIN runs r ON r.id=t.run_id
-		  WHERE t.status IN ('ready','retry_wait')
-		    AND t.available_at <= now()
-		    AND r.status IN ('pending','running')
-		  ORDER BY t.priority DESC, t.available_at ASC, t.created_at ASC
-		  FOR UPDATE OF t SKIP LOCKED
-		  LIMIT 1)
-		RETURNING `+taskCols, workerID, lease.Seconds()))
-	if errors.Is(err, ErrNotFound) {
-		return Task{}, ErrNotFound
-	}
-	return task, err
-}
-
-// CompleteTask records success, fenced by lease owner + token. Returns
-// false when the write was fenced out (lease lost to another worker).
-func (s *Store) CompleteTask(ctx context.Context, task Task, workerID string, output json.RawMessage) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `
-		UPDATE tasks SET status='succeeded', output=$4::jsonb, error=NULL,
-		  finished_at=now(), lease_owner=NULL, lease_expires_at=NULL, updated_at=now()
-		WHERE id=$1::uuid AND lease_owner=$2 AND fencing_token=$3 AND status='running'`,
-		task.ID, workerID, task.FencingToken, string(output))
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
-}
-
-// FailTask records a failure: retry_wait with backoff, or dead_letter when
-// attempts are exhausted. Fenced exactly like CompleteTask.
-func (s *Store) FailTask(ctx context.Context, task Task, workerID, errMsg string, backoff time.Duration) (string, bool, error) {
-	status := domain.TaskRetryWait
-	availableAt := time.Now().Add(backoff)
-	if task.Attempt >= task.MaxAttempts {
-		status = domain.TaskDeadLetter
-		availableAt = time.Now()
-	}
-	tag, err := s.Pool.Exec(ctx, `
-		UPDATE tasks SET status=$4, error=$5, available_at=$6,
-		  finished_at=CASE WHEN $4='dead_letter' THEN now() ELSE finished_at END,
-		  lease_owner=NULL, lease_expires_at=NULL, updated_at=now()
-		WHERE id=$1::uuid AND lease_owner=$2 AND fencing_token=$3 AND status='running'`,
-		task.ID, workerID, task.FencingToken, status, errMsg, availableAt)
-	if err != nil {
-		return "", false, err
-	}
-	return status, tag.RowsAffected() == 1, nil
-}
-
-// ExtendLease renews a running task's lease; false means we lost it.
-func (s *Store) ExtendLease(ctx context.Context, task Task, workerID string, lease time.Duration) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `
-		UPDATE tasks SET lease_expires_at=now()+($4 * interval '1 second')
-		WHERE id=$1::uuid AND lease_owner=$2 AND fencing_token=$3 AND status='running'`,
-		task.ID, workerID, task.FencingToken, lease.Seconds())
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() == 1, nil
-}
-
-func (s *Store) AddTaskLog(ctx context.Context, task Task, level, message string) {
-	_, _ = s.Pool.Exec(ctx,
-		`INSERT INTO task_logs(tenant_id, run_id, task_id, level, message)
-		 VALUES ($1::uuid,$2::uuid,$3::uuid,$4,$5)`,
-		task.TenantID, task.RunID, task.ID, level, message)
-}
-
-func (s *Store) RegisterWorker(ctx context.Context, id, name, hostname string, concurrency int) error {
-	_, err := s.Pool.Exec(ctx, `
-		INSERT INTO workers(id,name,hostname,status,concurrency,running_tasks,last_heartbeat_at,started_at)
-		VALUES ($1,$2,$3,'online',$4,0,now(),now())
-		ON CONFLICT (id) DO UPDATE SET name=$2, hostname=$3, status='online',
-		  concurrency=$4, last_heartbeat_at=now(), started_at=now()`,
-		id, name, hostname, concurrency)
-	return err
-}
-
-func (s *Store) HeartbeatWorker(ctx context.Context, id string, running int) error {
-	_, err := s.Pool.Exec(ctx,
-		`UPDATE workers SET status='online', running_tasks=$2, last_heartbeat_at=now() WHERE id=$1`,
-		id, running)
-	return err
-}
-
-func (s *Store) MarkWorkerOffline(ctx context.Context, id string) {
-	_, _ = s.Pool.Exec(ctx,
-		`UPDATE workers SET status='offline', running_tasks=0 WHERE id=$1`, id)
 }
