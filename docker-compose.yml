@@ -1,0 +1,73 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: orbitflow
+      POSTGRES_USER: orbitflow
+      POSTGRES_PASSWORD: orbitflow
+    ports:
+      - "5432:5432"
+    volumes:
+      - orbitflow-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orbitflow -d orbitflow"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/app/api"]
+    environment:
+      DATABASE_URL: postgres://orbitflow:orbitflow@postgres:5432/orbitflow?sslmode=disable
+      API_ADDR: ":8080"
+      JWT_SECRET: ${JWT_SECRET:-orbitflow-dev-secret-change-me}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/app/scheduler"]
+    environment:
+      DATABASE_URL: postgres://orbitflow:orbitflow@postgres:5432/orbitflow?sslmode=disable
+      SCHEDULER_INTERVAL_MS: "1000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["/app/worker"]
+    environment:
+      DATABASE_URL: postgres://orbitflow:orbitflow@postgres:5432/orbitflow?sslmode=disable
+      WORKER_CONCURRENCY: "4"
+      LEASE_SECONDS: "15"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_started
+    # Muốn thêm worker: docker compose up -d --scale worker=3
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
+volumes:
+  orbitflow-pgdata:

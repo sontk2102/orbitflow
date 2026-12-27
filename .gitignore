@@ -1,0 +1,15 @@
+# Go
+*.exe
+*.test
+*.out
+/bin/
+/tmp/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Local env / dữ liệu
+.env
+*.log
+.DS_Store
